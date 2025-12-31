@@ -1,0 +1,201 @@
+<!doctype html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <style>
+    html, body { margin:0; height:100%; overflow:hidden; background:#222; }
+    #wrap { position:fixed; inset:0; background:#ddd; }
+    canvas { position:absolute; inset:0; width:100%; height:100%; display:block; touch-action:none; }
+    #ui {
+      position:fixed; left:12px; top:12px; display:flex; gap:10px; align-items:center;
+      padding:10px 12px; border-radius:12px; background:rgba(255,255,255,0.9);
+      font:14px system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    input[type="range"] { width:140px; }
+    button { padding:6px 10px; border-radius:10px; border:1px solid #bbb; background:#fff; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="base"></canvas>
+    <canvas id="stroke"></canvas>
+  </div>
+
+  <div id="ui">
+    <label>Size <input id="size" type="range" min="1" max="60" value="10"></label>
+    <label>Opacity <input id="op" type="range" min="0.05" max="1" step="0.05" value="1"></label>
+    <input id="color" type="color" value="#111111" title="Color">
+    <button id="clear">Clear</button>
+    <button id="export">Export PNG</button>
+  </div>
+
+<script>
+const base = document.getElementById("base");
+const stroke = document.getElementById("stroke");
+const bctx = base.getContext("2d", { alpha:false });
+const sctx = stroke.getContext("2d");
+
+const sizeEl = document.getElementById("size");
+const opEl = document.getElementById("op");
+const colorEl = document.getElementById("color");
+
+function setupCtx(ctx) {
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+}
+setupCtx(bctx); setupCtx(sctx);
+
+function resize() {
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const w = innerWidth, h = innerHeight;
+
+  // preserve existing base drawing across resize
+  const tmp = document.createElement("canvas");
+  tmp.width = base.width; tmp.height = base.height;
+  tmp.getContext("2d").drawImage(base, 0, 0);
+
+  base.width = Math.floor(w * dpr);
+  base.height = Math.floor(h * dpr);
+  stroke.width = base.width;
+  stroke.height = base.height;
+
+  bctx.setTransform(dpr,0,0,dpr,0,0);
+  sctx.setTransform(dpr,0,0,dpr,0,0);
+
+  // fill white background and restore (scaled)
+  bctx.fillStyle = "#ffffff";
+  bctx.fillRect(0,0,w,h);
+  if (tmp.width && tmp.height) {
+    bctx.drawImage(tmp, 0, 0, tmp.width / dpr, tmp.height / dpr);
+  }
+  sctx.clearRect(0,0,w,h);
+}
+addEventListener("resize", resize);
+resize();
+
+let drawing = false;
+let pts = []; // points for current stroke
+let lastMoveT = 0;
+
+function dist2(a,b){ const dx=a.x-b.x, dy=a.y-b.y; return dx*dx+dy*dy; }
+
+function pressureOrFallback(e) {
+  // Pointer Events pressure is [0..1]. If unsupported it may be 0 or 0.5; clamp.
+  const p = typeof e.pressure === "number" ? e.pressure : 0.5;
+  return Math.min(1, Math.max(0, p || 0.5));
+}
+
+function brushRadius(e) {
+  const baseSize = Number(sizeEl.value);
+  const p = pressureOrFallback(e);
+  // If pencil supports pressure: vary size. If not: stays near base.
+  return baseSize * (0.35 + 0.65 * p);
+}
+
+function strokeStyle(ctx, e) {
+  ctx.strokeStyle = colorEl.value;
+  ctx.globalAlpha = Number(opEl.value);
+  ctx.lineWidth = brushRadius(e) * 2;
+}
+
+function drawSmoothStroke(ctx, points, e) {
+  if (points.length < 2) return;
+  strokeStyle(ctx, e);
+
+  ctx.beginPath();
+  ctx.moveTo(points[0].x, points[0].y);
+
+  // quadratic smoothing through midpoints
+  for (let i = 1; i < points.length - 1; i++) {
+    const p0 = points[i];
+    const p1 = points[i+1];
+    const mx = (p0.x + p1.x) / 2;
+    const my = (p0.y + p1.y) / 2;
+    ctx.quadraticCurveTo(p0.x, p0.y, mx, my);
+  }
+  const last = points[points.length - 1];
+  ctx.lineTo(last.x, last.y);
+  ctx.stroke();
+}
+
+function clearStroke() {
+  sctx.setTransform(1,0,0,1,0,0);
+  sctx.clearRect(0,0,stroke.width, stroke.height);
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  sctx.setTransform(dpr,0,0,dpr,0,0);
+}
+
+function commitStroke() {
+  // composite stroke onto base, then clear overlay
+  bctx.globalAlpha = 1;
+  bctx.drawImage(stroke, 0, 0, stroke.width, stroke.height,
+                         0, 0, stroke.width, stroke.height);
+  clearStroke();
+}
+
+function onDown(e) {
+  // Pencil draws; finger is ignored (you can add pan/zoom later if you want).
+  if (e.pointerType !== "pen") return;
+  drawing = true;
+  pts = [{ x: e.clientX, y: e.clientY }];
+  stroke.setPointerCapture(e.pointerId);
+  lastMoveT = performance.now();
+  e.preventDefault();
+}
+
+function onMove(e) {
+  if (!drawing || e.pointerType !== "pen") return;
+
+  const now = performance.now();
+  // simple throttle so we don't overdraw on high-frequency events
+  if (now - lastMoveT < 4) return;
+  lastMoveT = now;
+
+  const p = { x: e.clientX, y: e.clientY };
+  const prev = pts[pts.length - 1];
+  // distance filter
+  if (prev && dist2(prev, p) < 1.5 * 1.5) return;
+
+  pts.push(p);
+
+  clearStroke();
+  drawSmoothStroke(sctx, pts, e);
+  e.preventDefault();
+}
+
+function onUp(e) {
+  if (e.pointerType !== "pen") return;
+  if (!drawing) return;
+  drawing = false;
+
+  // final render + commit
+  clearStroke();
+  drawSmoothStroke(sctx, pts, e);
+  commitStroke();
+  pts = [];
+  e.preventDefault();
+}
+
+stroke.addEventListener("pointerdown", onDown);
+stroke.addEventListener("pointermove", onMove);
+stroke.addEventListener("pointerup", onUp);
+stroke.addEventListener("pointercancel", onUp);
+
+// UI
+document.getElementById("clear").onclick = () => {
+  const w = innerWidth, h = innerHeight;
+  bctx.fillStyle = "#ffffff";
+  bctx.fillRect(0,0,w,h);
+  clearStroke();
+};
+
+document.getElementById("export").onclick = () => {
+  // export base canvas as PNG
+  const a = document.createElement("a");
+  a.download = "drawing.png";
+  a.href = base.toDataURL("image/png");
+  a.click();
+};
+</script>
+</body>
+</html>
